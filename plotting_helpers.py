@@ -26,7 +26,9 @@ class MeshBatchTrace:
     gradient: np.ndarray      # (B, N, 3) dT/dx_k of each batch (vertex, xyz)
     dJ: np.ndarray            # (B, N, 3) Jacobian term of gradient
     datt: np.ndarray          # (B, N, 3) attenuation term; gradient = dJ + datt
-    df: pd.DataFrame          # per batch: batch, T_batch, T, T_std (running mean and its SE)
+    particles: np.ndarray     # (B,) particles in each batch (they vary under adaptive_batches)
+    df: pd.DataFrame          # per batch: batch, particles, T_batch, T, T_std (running
+                              # particle-weighted mean and its SE)
 
 @dataclass
 class BatchedNpz:
@@ -50,14 +52,22 @@ def load_batched(path: str) -> BatchedNpz:
         
     return BatchedNpz(names, metadata, df)
 
-def running_mean_se(values):
-    """Running mean and standard error of the mean over axis 0 (SE is NaN at batch 1)."""
+def running_mean_se(values, weights=None):
+    """Running mean and standard error of the mean over axis 0 (SE is NaN at batch 1).
+
+    With ``weights`` (particles per batch) the mean is particle-weighted and
+    SE^2 = sum_b n_b (x_b - mean)^2 / ((B - 1) N), as in adaptive_batches.pooled.
+    """
     values = np.asarray(values, dtype=float)
-    b = np.arange(1, len(values) + 1).reshape(-1, *([1] * (values.ndim - 1)))
-    mean = np.cumsum(values, axis=0) / b
+    shape = (-1, *([1] * (values.ndim - 1)))
+    w = np.ones(len(values)) if weights is None else np.asarray(weights, dtype=float)
+    b = np.arange(1, len(values) + 1).reshape(shape)
+    total = np.cumsum(w).reshape(shape)
+    w = w.reshape(shape)
+    mean = np.cumsum(w * values, axis=0) / total
     with np.errstate(invalid="ignore", divide="ignore"):
-        variance = (np.cumsum(values ** 2, axis=0) - b * mean ** 2) / (b - 1)
-        se = np.sqrt(np.maximum(variance, 0) / b)
+        variance = (np.cumsum(w * values ** 2, axis=0) / total - mean ** 2) / (b - 1)
+        se = np.sqrt(np.maximum(variance, 0))
     se[0] = np.nan
     return mean, se
 
@@ -67,11 +77,13 @@ def load_mesh_trace(directory) -> MeshBatchTrace:
     settings = json.loads((directory / "settings.json").read_text())
     with np.load(directory / "sample.npz") as d:
         flux = d["batch_flux"]
-        T, T_std = running_mean_se(flux)
-        df = pd.DataFrame({"batch": np.arange(1, len(flux) + 1), "T_batch": flux,
-                           "T": T, "T_std": T_std})
-        return MeshBatchTrace(settings, d["coordinates"], d["faces"], flux,
-                              d["batch_gradient"], d["batch_dJ"], d["batch_datt"], df)
+        particles = (d["batch_particles"] if "batch_particles" in d.files
+                     else np.full(len(flux), settings["particles"]))
+        T, T_std = running_mean_se(flux, particles)
+        df = pd.DataFrame({"batch": np.arange(1, len(flux) + 1), "particles": particles,
+                           "T_batch": flux, "T": T, "T_std": T_std})
+        return MeshBatchTrace(settings, d["coordinates"], d["faces"], flux, d["batch_gradient"],
+                              d["batch_dJ"], d["batch_datt"], particles, df)
 
 
 def vertex_normals(coordinates, faces):
@@ -94,14 +106,16 @@ def normal_components(trace: MeshBatchTrace, values=None):
     return np.einsum("bkc,kc->bk", values, vertex_normals(trace.coordinates, trace.faces))
 
 
-def total_relative_noise(batch_gradient):
+def total_relative_noise(batch_gradient, weights=None):
     """Debiased total relative noise rho of the batch-mean gradient (inf while noise dominates).
 
     rho = sqrt(sum_i SE_i^2) / ||g||, with ||g||^2 estimated as ||mean||^2 - sum_i SE_i^2.
+    ``weights`` (particles per batch) gives the particle-weighted estimate.
     """
     g = np.asarray(batch_gradient, dtype=float).reshape(len(batch_gradient), -1)
-    noise2 = g.var(axis=0, ddof=1).sum() / len(g)
-    signal2 = np.sum(g.mean(axis=0) ** 2) - noise2
+    mean, se = running_mean_se(g, weights)
+    noise2 = np.sum(se[-1] ** 2)
+    signal2 = np.sum(mean[-1] ** 2) - noise2
     return float(np.sqrt(noise2 / signal2)) if signal2 > 0 else np.inf
 
 
@@ -145,15 +159,101 @@ def load_optimization_run(directory, name=None) -> OptimizationRun:
             continue
         folder = directory / e["directory"]
         with np.load(folder / "sample.npz") as s:
-            rho = total_relative_noise(s["batch_gradient"]) if "batch_gradient" in s.files else np.nan
+            weights = s["batch_particles"] if "batch_particles" in s.files else None
+            rho = (total_relative_noise(s["batch_gradient"], weights)
+                   if "batch_gradient" in s.files else np.nan)
             status = str(s["adaptive_status"][-1]) if "adaptive_status" in s.files else None
+            histories = int(weights.sum()) if weights is not None else e["num_realizations"] * e["particles"]
         rows.append(dict(evaluation=e["index"], iteration=iteration_of.get(e["index"]),
                          mesh=e["mesh"], T=e["tally_mean"], T_std=e["tally_std_dev"],
                          batches=e["num_realizations"], particles=e["particles"], rho=rho,
+                         histories=histories,
                          sim_seconds=_simulation_seconds(folder / "transport.log"),
                          adaptive_status=status))
     evaluations = pd.DataFrame(rows)
     evaluations["T_rse"] = evaluations["T_std"] / evaluations["T"].abs()
-    evaluations["histories"] = evaluations["batches"] * evaluations["particles"]
     evaluations["cumulative_histories"] = evaluations["histories"].cumsum()
     return OptimizationRun(name or directory.name, history["int_run"], evaluations, trials)
+
+
+# --- adaptive_batches strategy experiments (data/adaptive-batch-strategies) ---------------
+
+STRATEGY_ORDER = ["fixed", "sequential", "bootstrap", "geometric", "predictive"]
+
+
+@dataclass
+class Reference:
+    """A long equal-batch run standing in for the true flux and gradient."""
+    flux: float
+    flux_se: float
+    gradient: np.ndarray   # (3N,) flattened vertex gradient
+    gradient_se2: float    # sum of squared per-element standard errors
+    particles: int
+
+
+def load_reference(directory, drop_largest=0) -> Reference:
+    """Pool a reference trace, optionally without the ``drop_largest`` batches whose
+    gradient lies farthest (squared distance) from the elementwise median batch."""
+    trace = load_mesh_trace(directory)
+    g = trace.gradient.reshape(len(trace.flux), -1)
+    distance = np.sum((g - np.median(g, axis=0)) ** 2, axis=1)
+    keep = np.sort(np.argsort(distance)[:len(g) - drop_largest])
+    g_mean, g_se = running_mean_se(g[keep], trace.particles[keep])
+    f_mean, f_se = running_mean_se(trace.flux[keep], trace.particles[keep])
+    return Reference(float(f_mean[-1]), float(f_se[-1]), g_mean[-1], float(np.sum(g_se[-1] ** 2)),
+                     int(trace.particles[keep].sum()))
+
+
+def strategy_trace(trace: MeshBatchTrace, reference: Reference) -> pd.DataFrame:
+    """Per batch: running estimates of the error (est_*) and the error against the reference.
+
+    actual_rho = sqrt(||g_b - g_ref||^2 - sum SE_ref^2) / ||g||, with
+    ||g||^2 = ||g_ref||^2 - sum SE_ref^2, removes the reference's own expected noise
+    (clipped at 0); actual_flux_rel does the same with the reference flux SE.
+    """
+    g = trace.gradient.reshape(len(trace.flux), -1)
+    mean, se = running_mean_se(g, trace.particles)
+    noise2 = np.sum(se ** 2, axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        est_rho = np.where(np.sum(mean ** 2, axis=1) > noise2,
+                           np.sqrt(noise2 / (np.sum(mean ** 2, axis=1) - noise2)), np.inf)
+    norm2 = np.sum(reference.gradient ** 2) - reference.gradient_se2
+    d2 = np.sum((mean - reference.gradient) ** 2, axis=1) - reference.gradient_se2
+    df = trace.df.rename(columns={"T": "flux", "T_std": "flux_se"}).drop(columns="T_batch")
+    df["cumulative_particles"] = np.cumsum(trace.particles)
+    df["est_flux_rel"] = df["flux_se"] / df["flux"].abs()
+    df["est_rho"] = est_rho
+    df["actual_flux_rel"] = np.sqrt(np.maximum(
+        (df["flux"] - reference.flux) ** 2 - reference.flux_se ** 2, 0)) / reference.flux
+    df["actual_rho"] = np.sqrt(np.maximum(d2, 0) / norm2)
+    return df
+
+
+def load_strategy_runs(directory, reference: Reference):
+    """Parse ``runs/<strategy>/seed_<s>`` batch traces.
+
+    Returns (summary, traces): summary has one row per run (strategy, seed, status,
+    batches, particles, max_batch, seconds = summed batch transport time, and the
+    final row of its trace); traces maps (strategy, seed) to ``strategy_trace``
+    plus per-batch ``seconds``.
+    """
+    rows, traces = [], {}
+    for folder in sorted(Path(directory).glob("*/seed_*")):
+        strategy, seed = folder.parent.name, int(folder.name.split("_")[1])
+        if not (folder / "sample.npz").exists():
+            continue
+        df = strategy_trace(load_mesh_trace(folder), reference)
+        with np.load(folder / "sample.npz") as s:
+            df["seconds"] = s["batch_seconds"]
+            status = str(s["adaptive_status"][-1])
+        traces[strategy, seed] = df
+        last = df.iloc[-1]
+        rows.append(dict(strategy=strategy, seed=seed, status=status, batches=len(df),
+                         particles=int(last["cumulative_particles"]),
+                         max_batch=int(df["particles"].max()), seconds=df["seconds"].sum(),
+                         est_flux_rel=last["est_flux_rel"], actual_flux_rel=last["actual_flux_rel"],
+                         est_rho=last["est_rho"], actual_rho=last["actual_rho"]))
+    summary = pd.DataFrame(rows)
+    summary["strategy"] = pd.Categorical(summary["strategy"],
+                                         [s for s in STRATEGY_ORDER if s in set(summary["strategy"])])
+    return summary.sort_values(["strategy", "seed"], ignore_index=True), traces
