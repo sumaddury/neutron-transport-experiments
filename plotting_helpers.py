@@ -178,7 +178,7 @@ def load_optimization_run(directory, name=None) -> OptimizationRun:
 
 # --- adaptive_batches strategy experiments (data/adaptive-batch-strategies) ---------------
 
-STRATEGY_ORDER = ["fixed", "sequential", "bootstrap", "geometric", "predictive"]
+STRATEGY_ORDER = ["fixed", "sequential", "bootstrap", "geometric", "predictive", "stein"]
 
 
 @dataclass
